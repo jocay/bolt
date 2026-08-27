@@ -1,0 +1,18 @@
+[package]
+name = "bolt"
+version = "0.1.0"
+edition = "2021"
+description = "bolt — 极速单文件 MCP 命令执行服务器 (stdio / Streamable HTTP)"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
