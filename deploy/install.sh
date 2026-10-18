@@ -14,6 +14,8 @@
 #   --allow <a,b>     命令白名单
 #   --deny <a,b>      命令黑名单
 #   --timeout-ms <n>  命令默认超时(默认 30000)
+#   --file-root <d1,d2>  文件工具与 /files 只能访问这些目录(配置 --allow 时必须设置,否则文件功能禁用)
+#   --max-upload <n>  PUT /files 单次上传上限,支持 K/M/G(默认 2G)
 #   --binary <src>    二进制来源:本地路径 或 http(s) URL(默认从 Gitea Release 下载)
 #   --no-start        只安装不启动
 #   --no-enable       不设置开机自启
@@ -24,6 +26,8 @@ TOKEN="${BOLT_TOKEN:-}"
 ALLOW=""
 DENY=""
 TIMEOUT_MS="${BOLT_TIMEOUT_MS:-30000}"
+FILE_ROOT=""
+MAX_UPLOAD=""
 BINARY_SRC=""
 NO_START=0
 NO_ENABLE=0
@@ -35,6 +39,8 @@ while [ $# -gt 0 ]; do
         --allow) ALLOW="${2:-}"; shift 2 ;;
         --deny) DENY="${2:-}"; shift 2 ;;
         --timeout-ms) TIMEOUT_MS="${2:-}"; shift 2 ;;
+        --file-root) FILE_ROOT="${2:-}"; shift 2 ;;
+        --max-upload) MAX_UPLOAD="${2:-}"; shift 2 ;;
         --binary) BINARY_SRC="${2:-}"; shift 2 ;;
         --no-start) NO_START=1; shift ;;
         --no-enable) NO_ENABLE=1; shift ;;
@@ -150,6 +156,8 @@ if [ "$OS" = Darwin ]; then
         <key>BOLT_ALLOW</key><string>$(xml_escape "$ALLOW")</string>
         <key>BOLT_DENY</key><string>$(xml_escape "$DENY")</string>
         <key>BOLT_TIMEOUT_MS</key><string>$(xml_escape "$TIMEOUT_MS")</string>
+        <key>BOLT_FILE_ROOT</key><string>$(xml_escape "$FILE_ROOT")</string>
+        <key>BOLT_MAX_UPLOAD</key><string>$(xml_escape "$MAX_UPLOAD")</string>
     </dict>
     <key>WorkingDirectory</key><string>/var/root</string>
     <key>RunAtLoad</key><true/>
@@ -199,6 +207,12 @@ if [ -n "$ALLOW" ]; then
 fi
 if [ -n "$DENY" ]; then
     printf 'BOLT_DENY=%s\n' "$DENY" >> "$ENV_FILE"
+fi
+if [ -n "$FILE_ROOT" ]; then
+    printf 'BOLT_FILE_ROOT=%s\n' "$FILE_ROOT" >> "$ENV_FILE"
+fi
+if [ -n "$MAX_UPLOAD" ]; then
+    printf 'BOLT_MAX_UPLOAD=%s\n' "$MAX_UPLOAD" >> "$ENV_FILE"
 fi
 [ -z "$TOKEN" ] && [ -z "$ALLOW" ] && [ -z "$DENY" ] && \
     printf '# 默认无认证无白名单;监听公网时请设置 BOLT_TOKEN 与 BOLT_ALLOW\n' >> "$ENV_FILE"
