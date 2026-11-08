@@ -124,6 +124,25 @@ fetch() {
         die "需要 curl 或 wget"
     fi
 }
+release_asset_url() {
+    awk -v name="$2" '
+        {
+            n = split($0, part, "{")
+            for (i = 1; i <= n; i++) {
+                if (part[i] ~ "\"name\":\"" name "\"") {
+                    if (match(part[i], /"browser_download_url":"[^"]+"/)) {
+                        url = substr(part[i], RSTART, RLENGTH)
+                        sub(/^"browser_download_url":"/, "", url)
+                        sub(/"$/, "", url)
+                        print url
+                        exit
+                    }
+                }
+            }
+        }
+    ' "$1"
+}
+
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -160,16 +179,21 @@ else
     fi
     say "下载站点: $HOST"
     if [ -z "$VERSION" ]; then
-        fetch "$HOST/api/v1/repos/$REPO/releases/latest" "$TMP/latest.json" || die "查询最新版本失败"
-        VERSION=$(sed -n 's/.*"tag_name":"\([^"]*\)".*/\1/p' "$TMP/latest.json")
+        fetch "$HOST/api/v1/repos/$REPO/releases/latest" "$TMP/release.json" || die "查询最新版本失败"
+        VERSION=$(sed -n 's/.*"tag_name":"\([^"]*\)".*/\1/p' "$TMP/release.json")
         [ -n "$VERSION" ] || die "无法解析最新版本号"
+    else
+        fetch "$HOST/api/v1/repos/$REPO/releases/tags/$VERSION" "$TMP/release.json" || die "查询 Release $VERSION 失败"
     fi
-    BASE="$HOST/$REPO/releases/download/$VERSION"
-    say "从 Release 下载: $BASE/bolt-$PLATFORM-$ARCH"
-    fetch "$BASE/bolt-$PLATFORM-$ARCH" "$TMP/bolt" || die "下载失败,请确认 Release $VERSION 有 bolt-$PLATFORM-$ARCH 附件"
+    ASSET="bolt-$PLATFORM-$ARCH"
+    ASSET_URL=$(release_asset_url "$TMP/release.json" "$ASSET")
+    [ -n "$ASSET_URL" ] || die "Release $VERSION 缺少 $ASSET 附件"
+    say "从 Release 下载: $ASSET_URL"
+    fetch "$ASSET_URL" "$TMP/bolt" || die "下载失败"
     # 有 SHA256SUMS 附件时校验
-    if fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
-        want=$(awk -v f="bolt-$PLATFORM-$ARCH" '$2 == f || $2 == "*" f {print $1}' "$TMP/SHA256SUMS")
+    SUMS_URL=$(release_asset_url "$TMP/release.json" SHA256SUMS)
+    if [ -n "$SUMS_URL" ] && fetch "$SUMS_URL" "$TMP/SHA256SUMS" 2>/dev/null; then
+        want=$(awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1}' "$TMP/SHA256SUMS")
         if command -v sha256sum >/dev/null 2>&1; then
             got=$(sha256sum "$TMP/bolt" | awk '{print $1}')
         else
