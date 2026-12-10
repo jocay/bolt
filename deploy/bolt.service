@@ -1,6 +1,6 @@
 [Unit]
 Description=bolt - 极速单文件 MCP 命令执行服务器
-Documentation=https://git.jocay.qzz.io/jocay/bolt
+Documentation=https://github.com/jocay/bolt
 After=network-online.target
 Wants=network-online.target
 

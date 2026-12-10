@@ -10,26 +10,22 @@
 
 ### 一键安装(Linux / macOS)
 
-在目标设备上执行(需要 root;已经是 root 时去掉 `sudo`)。IPv4 网络用 `git.jocayn.qzz.io`,IPv6 网络用 `git.draws.qzz.io`:
+在目标设备上执行(需要 root;已经是 root 时去掉 `sudo`):
 
 ```bash
-# IPv4
-curl -fsSL https://git.jocayn.qzz.io/jocay/bolt/raw/branch/main/deploy/install.sh | sudo sh -s -- --http 0.0.0.0:8080 --token 你的令牌
-
-# IPv6
-curl -fsSL https://git.draws.qzz.io/jocay/bolt/raw/branch/main/deploy/install.sh | sudo sh -s -- --http 0.0.0.0:8080 --token 你的令牌
+curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/install.sh | sudo sh -s -- --http 0.0.0.0:8080 --token 你的令牌
 ```
 
-脚本会:识别平台 → 从 Release 下载最新版二进制并校验 SHA-256 → 装到 `/usr/local/bin/bolt` → 写入配置 → 注册系统服务(Linux 为 systemd 的 `bolt`,macOS 为 launchd 的 `io.jocay.bolt`)→ 设置开机自启并启动。
+脚本会:识别平台 → 从 GitHub Release 下载最新版二进制并校验 SHA-256 → 装到 `/usr/local/bin/bolt` → 写入配置 → 注册系统服务(Linux 为 systemd 的 `bolt`,macOS 为 launchd 的 `io.jocay.bolt`)→ 设置开机自启并启动。
 
-- 目前 Release 提供 `linux-amd64`(glibc ≥ 2.28,Debian 10 / Ubuntu 18.10 及以上)和 `darwin-arm64`(macOS 11+,Apple Silicon);其他平台请[从源码构建](#从源码构建)后用 `--binary` 安装。
+- 目前 Release 提供 `linux-amd64` / `linux-arm64`(glibc ≥ 2.28,Debian 10 / Ubuntu 18.10 及以上)和 `darwin-arm64` / `darwin-amd64`(macOS 11+);其他平台请[从源码构建](#从源码构建)后用 `--binary` 安装。
 - 只在本机使用、或放在反向代理后面时,监听 `127.0.0.1:端口` 即可;直接对外监听 `0.0.0.0` 时务必设置 `--token`。
 - 已安装的设备再次执行会被拒绝,以免按新参数重写配置时丢掉令牌。升级请用[更新](#更新),确实要重装加 `--reinstall`。
 
 更多参数写在 `sh -s --` 之后,例如限制命令和文件目录:
 
 ```bash
-curl -fsSL https://git.jocayn.qzz.io/jocay/bolt/raw/branch/main/deploy/install.sh | sudo sh -s -- \
+curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/install.sh | sudo sh -s -- \
     --http 0.0.0.0:8080 --token 你的令牌 --allow "git,docker,ls" --file-root /srv/data
 ```
 
@@ -46,7 +42,7 @@ curl -fsSL https://git.jocayn.qzz.io/jocay/bolt/raw/branch/main/deploy/install.s
 | `--reinstall` | 已安装时按本次参数重写配置 |
 | `--no-start` / `--no-enable` | 只安装不启动 / 不设开机自启 |
 
-环境变量:`BOLT_GIT_HOST` 指定下载站点(默认先试 `git.jocayn.qzz.io`,不通再试 `git.draws.qzz.io`),`BOLT_DL_URL` 直接指定二进制地址,`BOLT_DL_TOKEN` 用于私有仓库下载(与 `--token` 无关)。
+环境变量:`BOLT_VERSION` 同 `--version`,`BOLT_DL_URL` 直接指定二进制下载地址。
 
 装好后查看状态:
 
@@ -72,11 +68,7 @@ claude mcp add --transport http bolt https://bolt.example.com/mcp --header "Auth
 只替换二进制并重启服务,**保留现有配置**:
 
 ```bash
-# IPv4
-curl -fsSL https://git.jocayn.qzz.io/jocay/bolt/raw/branch/main/deploy/update.sh | sudo sh
-
-# IPv6
-curl -fsSL https://git.draws.qzz.io/jocay/bolt/raw/branch/main/deploy/update.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/update.sh | sudo sh
 ```
 
 - 已是最新版本时直接跳过,不会自动降级;新版本服务起不来时自动回滚,旧版本备份在 `/usr/local/bin/bolt.bak`。
@@ -86,11 +78,7 @@ curl -fsSL https://git.draws.qzz.io/jocay/bolt/raw/branch/main/deploy/update.sh 
 ### 卸载
 
 ```bash
-# IPv4
-curl -fsSL https://git.jocayn.qzz.io/jocay/bolt/raw/branch/main/deploy/uninstall.sh | sudo sh
-
-# IPv6
-curl -fsSL https://git.draws.qzz.io/jocay/bolt/raw/branch/main/deploy/uninstall.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/uninstall.sh | sudo sh
 ```
 
 删除服务、二进制和备份,默认同时删除配置与日志;要保留配置加 `sh -s -- --keep-config`。
@@ -271,13 +259,11 @@ sudo systemctl enable --now bolt                 # 开机自启 + 立即启动
 ### 发布新版本
 
 1. 修改 `Cargo.toml` 的 `version`,提交并推送。
-2. 编译附件(需要 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) 与 zig):
+2. 打标签并推送,GitHub Actions(`.github/workflows/release.yml`)会自动编译并发布 Release:
 
    ```bash
-   cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28   # bolt-linux-amd64,只依赖 glibc 2.28
-   cargo zigbuild --release --target aarch64-apple-darwin            # bolt-darwin-arm64,安装时缺少签名会自动补 ad-hoc 签名
-   sha256sum bolt-* > SHA256SUMS
+   git tag v0.3.0 && git push origin v0.3.0
    ```
 
-   直接 `cargo build` 的产物依赖构建机的 glibc 版本,拿到较老的系统上可能无法运行。
-3. 在 Gitea 上新建 Release(tag 如 `v0.3.0`),上传 `bolt-linux-amd64`、`bolt-darwin-arm64` 和 `SHA256SUMS`。脚本按 `/api/v1/repos/jocay/bolt/releases/latest` 识别最新版本,发布后各设备执行[更新](#更新)命令即可。
+   标签必须与 `Cargo.toml` 版本一致。Linux 附件用 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) 指定 glibc 2.28 编译(直接 `cargo build` 的产物依赖构建机的 glibc 版本,较老的系统上可能无法运行),macOS 附件带 ad-hoc 签名,另附 `SHA256SUMS`。
+3. Release 发布后各设备执行[更新](#更新)命令即可。脚本通过 `https://github.com/jocay/bolt/releases/latest/download/<附件>` 下载最新版本。

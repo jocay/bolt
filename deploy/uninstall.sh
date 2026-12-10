@@ -2,8 +2,7 @@
 # bolt 卸载脚本(POSIX sh,需 root;Linux 使用 systemd,macOS 使用 launchd)
 #
 # 用法(在目标设备上):
-#   IPv4: curl -fsSL https://git.jocayn.qzz.io/jocay/bolt/raw/branch/main/deploy/uninstall.sh | sudo sh
-#   IPv6: curl -fsSL https://git.draws.qzz.io/jocay/bolt/raw/branch/main/deploy/uninstall.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/uninstall.sh | sudo sh
 #   保留配置: ... | sudo sh -s -- --keep-config
 #
 # 选项:

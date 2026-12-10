@@ -5,23 +5,19 @@
 # 新版本启动失败时自动回滚到旧版本。
 #
 # 用法(在目标设备上):
-#   IPv4: curl -fsSL https://git.jocayn.qzz.io/jocay/bolt/raw/branch/main/deploy/update.sh | sudo sh
-#   IPv6: curl -fsSL https://git.draws.qzz.io/jocay/bolt/raw/branch/main/deploy/update.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/update.sh | sudo sh
 #   传参: ... | sudo sh -s -- --version v0.2.0
 #
 # 选项:
 #   --version <tag>   安装指定版本(默认 Release 上的最新版本)
-#   --binary <src>    使用本地二进制或 http(s) URL,跳过 Release 下载
+#   --binary <src>    使用本地二进制或 http(s) URL,跳过 GitHub Release 下载
 #   --force           版本相同或更旧也照样安装
 #
 # 环境变量:
-#   BOLT_GIT_HOST     指定下载站点(如 https://git.jocayn.qzz.io),默认先试 IPv4 站点再试 IPv6 站点
-#   BOLT_DL_TOKEN     仓库为私有时的下载令牌
+#   BOLT_VERSION      同 --version
 set -eu
 
 REPO=jocay/bolt
-HOST4=https://git.jocayn.qzz.io
-HOST6=https://git.draws.qzz.io
 BIN_PATH=/usr/local/bin/bolt
 LABEL=io.jocay.bolt
 
@@ -66,62 +62,15 @@ case "$ARCH" in
 esac
 
 # ---------- 下载工具 ----------
-# fetch <url> <输出文件> [probe]:probe 用于探测站点,连接最多等 8 秒、总共 15 秒且不重试
+# fetch <url> <输出文件>
 fetch() {
-    if [ "${3:-}" = probe ]; then
-        c_opt="--connect-timeout 8 -m 15"; w_opt="-T 15 -t 1"
-    else
-        c_opt="--connect-timeout 15 --retry 3"; w_opt="-T 60 -t 3"
-    fi
     if command -v curl >/dev/null 2>&1; then
-        if [ -n "${BOLT_DL_TOKEN:-}" ]; then
-            curl -fsSL $c_opt -H "Authorization: token $BOLT_DL_TOKEN" -o "$2" "$1"
-        else
-            curl -fsSL $c_opt -o "$2" "$1"
-        fi
+        curl -fsSL --connect-timeout 15 --retry 3 -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        if [ -n "${BOLT_DL_TOKEN:-}" ]; then
-            wget -q $w_opt --header="Authorization: token $BOLT_DL_TOKEN" -O "$2" "$1"
-        else
-            wget -q $w_opt -O "$2" "$1"
-        fi
+        wget -q -T 60 -t 3 -O "$2" "$1"
     else
         die "需要 curl 或 wget"
     fi
-}
-
-release_asset_url() {
-    awk -v name="$2" '
-        {
-            n = split($0, part, "{")
-            for (i = 1; i <= n; i++) {
-                if (part[i] ~ "\"name\":\"" name "\"") {
-                    if (match(part[i], /"browser_download_url":"[^"]+"/)) {
-                        url = substr(part[i], RSTART, RLENGTH)
-                        sub(/^"browser_download_url":"/, "", url)
-                        sub(/"$/, "", url)
-                        print url
-                        exit
-                    }
-                }
-            }
-        }
-    ' "$1"
-}
-
-# 探测可用站点:先 IPv4 站点再 IPv6 站点(不强制协议族,由 curl 自动选择可用的 IPv4 / IPv6 地址)
-pick_host() {
-    if [ -n "${BOLT_GIT_HOST:-}" ]; then
-        HOST="${BOLT_GIT_HOST%/}"
-        return
-    fi
-    for h in "$HOST4" "$HOST6"; do
-        if fetch "$h/api/v1/version" "$TMP/probe" probe 2>/dev/null; then
-            HOST=$h
-            return
-        fi
-    done
-    die "无法连接 $HOST4 或 $HOST6,可用 BOLT_GIT_HOST 指定站点"
 }
 
 # ver_cmp a b:输出 1 / 0 / -1
@@ -147,7 +96,9 @@ say "当前版本: $CUR  平台: $PLATFORM/$ARCH"
 
 # ---------- 1. 获取新二进制 ----------
 NEW_BIN="$TMP/bolt"
+EXPLICIT=0
 if [ -n "$BINARY_SRC" ]; then
+    EXPLICIT=1
     if [ -f "$BINARY_SRC" ]; then
         cp "$BINARY_SRC" "$NEW_BIN"
     elif echo "$BINARY_SRC" | grep -q '^https\?://'; then
@@ -157,37 +108,18 @@ if [ -n "$BINARY_SRC" ]; then
         die "二进制来源不存在: $BINARY_SRC"
     fi
 else
-    pick_host
-    say "下载站点: $HOST"
-    if [ -z "$VERSION" ]; then
-        fetch "$HOST/api/v1/repos/$REPO/releases/latest" "$TMP/release.json" || die "查询最新版本失败"
-        VERSION=$(sed -n 's/.*"tag_name":"\([^"]*\)".*/\1/p' "$TMP/release.json")
-        [ -n "$VERSION" ] || die "无法解析最新版本号"
-        EXPLICIT=0
-    else
-        fetch "$HOST/api/v1/repos/$REPO/releases/tags/$VERSION" "$TMP/release.json" || die "查询 Release $VERSION 失败"
+    # GitHub Release 直链:latest/download 自动跳转到最新正式版本,无需调用 API(避免匿名限流)
+    if [ -n "$VERSION" ]; then
+        BASE="https://github.com/$REPO/releases/download/$VERSION"
         EXPLICIT=1
-    fi
-    TARGET=${VERSION#v}
-    if [ "$FORCE" -eq 0 ] && [ "$CUR" != unknown ]; then
-        c=$(ver_cmp "$TARGET" "$CUR")
-        if [ "$c" = 0 ]; then
-            say "已是最新版本 $CUR,无需更新(--force 可强制重装)"
-            exit 0
-        fi
-        if [ "$c" = -1 ] && [ "$EXPLICIT" -eq 0 ]; then
-            say "Release 上最新的是 $VERSION,比已安装的 $CUR 旧,不降级(需要降级请用 --version 指定)"
-            exit 0
-        fi
+    else
+        BASE="https://github.com/$REPO/releases/latest/download"
     fi
     ASSET="bolt-$PLATFORM-$ARCH"
-    ASSET_URL=$(release_asset_url "$TMP/release.json" "$ASSET")
-    [ -n "$ASSET_URL" ] || die "Release $VERSION 缺少 $ASSET 附件"
-    say "下载: $ASSET_URL"
-    fetch "$ASSET_URL" "$NEW_BIN" || die "下载失败"
+    say "下载: $BASE/$ASSET"
+    fetch "$BASE/$ASSET" "$NEW_BIN" || die "下载失败(Release ${VERSION:-latest} 可能缺少 $ASSET 附件)"
     # 有 SHA256SUMS 附件时校验
-    SUMS_URL=$(release_asset_url "$TMP/release.json" SHA256SUMS)
-    if [ -n "$SUMS_URL" ] && fetch "$SUMS_URL" "$TMP/SHA256SUMS" 2>/dev/null; then
+    if fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
         want=$(awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1}' "$TMP/SHA256SUMS")
         if command -v sha256sum >/dev/null 2>&1; then
             got=$(sha256sum "$NEW_BIN" | awk '{print $1}')
@@ -205,9 +137,16 @@ if [ "$PLATFORM" = darwin ]; then
 fi
 NEW_VER=$(bin_version "$NEW_BIN")
 [ -n "$NEW_VER" ] || die "新二进制无法在本机运行"
-if [ "$FORCE" -eq 0 ] && [ "$NEW_VER" = "$CUR" ]; then
-    say "已是版本 $CUR,无需更新(--force 可强制重装)"
-    exit 0
+if [ "$FORCE" -eq 0 ] && [ "$CUR" != unknown ]; then
+    c=$(ver_cmp "$NEW_VER" "$CUR")
+    if [ "$c" = 0 ]; then
+        say "已是最新版本 $CUR,无需更新(--force 可强制重装)"
+        exit 0
+    fi
+    if [ "$c" = -1 ] && [ "$EXPLICIT" -eq 0 ]; then
+        say "Release 上最新的是 $NEW_VER,比已安装的 $CUR 旧,不降级(需要降级请用 --version 指定)"
+        exit 0
+    fi
 fi
 say "新版本: $NEW_VER"
 

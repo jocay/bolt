@@ -2,9 +2,8 @@
 # bolt 一键安装脚本(POSIX sh,需 root; Linux 使用 systemd,macOS 使用 launchd)
 #
 # 用法(在目标设备上):
-#   方式 A - 从 Gitea Release 下载最新版二进制并安装:
-#     IPv4: curl -fsSL https://git.jocayn.qzz.io/jocay/bolt/raw/branch/main/deploy/install.sh | sudo sh -s -- --http 0.0.0.0:8080 --token 你的令牌
-#     IPv6: curl -fsSL https://git.draws.qzz.io/jocay/bolt/raw/branch/main/deploy/install.sh | sudo sh -s -- --http 0.0.0.0:8080 --token 你的令牌
+#   方式 A - 从 GitHub Release 下载最新版二进制并安装:
+#     curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/install.sh | sudo sh -s -- --http 0.0.0.0:8080 --token 你的令牌
 #   方式 B - 已把二进制拷到目标设备(如 scp):
 #     ./install.sh --binary ./bolt --http 0.0.0.0:8080 --token xxx --allow "git,docker"
 #
@@ -18,16 +17,14 @@
 #   --timeout-ms <n>  命令默认超时(默认 30000)
 #   --file-root <d1,d2>  文件工具与 /files 只能访问这些目录(配置 --allow 时必须设置,否则文件功能禁用)
 #   --max-upload <n>  PUT /files 单次上传上限,支持 K/M/G(默认 2G)
-#   --binary <src>    二进制来源:本地路径 或 http(s) URL(默认从 Gitea Release 下载)
+#   --binary <src>    二进制来源:本地路径 或 http(s) URL(默认从 GitHub Release 下载)
 #   --version <tag>   安装指定版本(默认 Release 上的最新版本)
 #   --reinstall       已安装时按本次参数重写配置(不加则拒绝覆盖,避免丢失令牌等配置)
 #   --no-start        只安装不启动
 #   --no-enable       不设置开机自启
 #
 # 环境变量:
-#   BOLT_GIT_HOST     指定下载站点(如 https://git.jocayn.qzz.io),默认先试 IPv4 站点再试 IPv6 站点
 #   BOLT_DL_URL       直接指定二进制下载地址
-#   BOLT_DL_TOKEN     仓库为私有时的下载令牌(与 --token 无关)
 set -eu
 
 HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:8080}"
@@ -62,8 +59,6 @@ while [ $# -gt 0 ]; do
 done
 
 REPO=jocay/bolt
-HOST4=https://git.jocayn.qzz.io
-HOST6=https://git.draws.qzz.io
 BIN_PATH=/usr/local/bin/bolt
 ENV_FILE=/etc/bolt.env
 UNIT_FILE=/etc/systemd/system/bolt.service
@@ -101,48 +96,16 @@ if [ "$REINSTALL" -eq 0 ] && [ -x "$BIN_PATH" ] && { [ -e "$ENV_FILE" ] || [ -e 
     die "检测到已安装的 bolt。升级请用 update.sh(保留配置);确实要按本次参数重写配置请加 --reinstall"
 fi
 
-# fetch <url> <输出文件> [probe]:probe 用于探测站点,连接最多等 8 秒、总共 15 秒且不重试
+# fetch <url> <输出文件>
 fetch() {
-    if [ "${3:-}" = probe ]; then
-        c_opt="--connect-timeout 8 -m 15"; w_opt="-T 15 -t 1"
-    else
-        c_opt="--connect-timeout 15 --retry 3"; w_opt="-T 60 -t 3"
-    fi
     if command -v curl >/dev/null 2>&1; then
-        if [ -n "${BOLT_DL_TOKEN:-}" ]; then
-            curl -fsSL $c_opt -H "Authorization: token $BOLT_DL_TOKEN" -o "$2" "$1"
-        else
-            curl -fsSL $c_opt -o "$2" "$1"
-        fi
+        curl -fsSL --connect-timeout 15 --retry 3 -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        if [ -n "${BOLT_DL_TOKEN:-}" ]; then
-            wget -q $w_opt --header="Authorization: token $BOLT_DL_TOKEN" -O "$2" "$1"
-        else
-            wget -q $w_opt -O "$2" "$1"
-        fi
+        wget -q -T 60 -t 3 -O "$2" "$1"
     else
         die "需要 curl 或 wget"
     fi
 }
-release_asset_url() {
-    awk -v name="$2" '
-        {
-            n = split($0, part, "{")
-            for (i = 1; i <= n; i++) {
-                if (part[i] ~ "\"name\":\"" name "\"") {
-                    if (match(part[i], /"browser_download_url":"[^"]+"/)) {
-                        url = substr(part[i], RSTART, RLENGTH)
-                        sub(/^"browser_download_url":"/, "", url)
-                        sub(/"$/, "", url)
-                        print url
-                        exit
-                    }
-                }
-            }
-        }
-    ' "$1"
-}
-
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -163,36 +126,17 @@ elif [ -n "${BOLT_DL_URL:-}" ]; then
     say "下载二进制: $BOLT_DL_URL"
     fetch "$BOLT_DL_URL" "$TMP/bolt" || die "下载失败"
 else
-    # 选择站点:BOLT_GIT_HOST 优先,否则先试 IPv4 站点再试 IPv6 站点
-    HOST=""
-    if [ -n "${BOLT_GIT_HOST:-}" ]; then
-        HOST="${BOLT_GIT_HOST%/}"
+    # GitHub Release 直链:latest/download 自动跳转到最新正式版本,无需调用 API(避免匿名限流)
+    if [ -n "$VERSION" ]; then
+        BASE="https://github.com/$REPO/releases/download/$VERSION"
     else
-        # 不强制协议族,由 curl 自动选择可用的 IPv4 / IPv6 地址
-        for h in "$HOST4" "$HOST6"; do
-            if fetch "$h/api/v1/version" "$TMP/probe" probe 2>/dev/null; then
-                HOST=$h
-                break
-            fi
-        done
-        [ -n "$HOST" ] || die "无法连接 $HOST4 或 $HOST6,可用 BOLT_GIT_HOST 指定站点"
-    fi
-    say "下载站点: $HOST"
-    if [ -z "$VERSION" ]; then
-        fetch "$HOST/api/v1/repos/$REPO/releases/latest" "$TMP/release.json" || die "查询最新版本失败"
-        VERSION=$(sed -n 's/.*"tag_name":"\([^"]*\)".*/\1/p' "$TMP/release.json")
-        [ -n "$VERSION" ] || die "无法解析最新版本号"
-    else
-        fetch "$HOST/api/v1/repos/$REPO/releases/tags/$VERSION" "$TMP/release.json" || die "查询 Release $VERSION 失败"
+        BASE="https://github.com/$REPO/releases/latest/download"
     fi
     ASSET="bolt-$PLATFORM-$ARCH"
-    ASSET_URL=$(release_asset_url "$TMP/release.json" "$ASSET")
-    [ -n "$ASSET_URL" ] || die "Release $VERSION 缺少 $ASSET 附件"
-    say "从 Release 下载: $ASSET_URL"
-    fetch "$ASSET_URL" "$TMP/bolt" || die "下载失败"
+    say "从 GitHub Release 下载: $BASE/$ASSET"
+    fetch "$BASE/$ASSET" "$TMP/bolt" || die "下载失败(Release ${VERSION:-latest} 可能缺少 $ASSET 附件)"
     # 有 SHA256SUMS 附件时校验
-    SUMS_URL=$(release_asset_url "$TMP/release.json" SHA256SUMS)
-    if [ -n "$SUMS_URL" ] && fetch "$SUMS_URL" "$TMP/SHA256SUMS" 2>/dev/null; then
+    if fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
         want=$(awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1}' "$TMP/SHA256SUMS")
         if command -v sha256sum >/dev/null 2>&1; then
             got=$(sha256sum "$TMP/bolt" | awk '{print $1}')
