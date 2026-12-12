@@ -17,6 +17,11 @@
 #   --timeout-ms <n>  命令默认超时(默认 30000)
 #   --file-root <d1,d2>  文件工具与 /files 只能访问这些目录(配置 --allow 时必须设置,否则文件功能禁用)
 #   --max-upload <n>  PUT /files 单次上传上限,支持 K/M/G(默认 2G)
+#   --max-calls <n>   并发工具调用上限(默认 128)
+#   --max-conns <n>   HTTP 连接上限(默认 512)
+#   --max-sessions <n>  shell 会话上限(默认 64)
+#   --session-buffer <n>  每会话输出缓冲大小(16K..64M,默认 16M)
+#   --buffer-budget <n>   大请求和命令捕获缓冲的共享额度(默认 512M)
 #   --binary <src>    二进制来源:本地路径 或 http(s) URL(默认从 GitHub Release 下载)
 #   --version <tag>   安装指定版本(默认 Release 上的最新版本)
 #   --reinstall       已安装时按本次参数重写配置(不加则拒绝覆盖,避免丢失令牌等配置)
@@ -34,29 +39,47 @@ DENY=""
 TIMEOUT_MS="${BOLT_TIMEOUT_MS:-30000}"
 FILE_ROOT=""
 MAX_UPLOAD=""
+MAX_CALLS="${BOLT_MAX_CALLS:-128}"
+MAX_CONNS="${BOLT_MAX_CONNS:-512}"
+MAX_SESSIONS="${BOLT_MAX_SESSIONS:-64}"
+SESSION_BUFFER="${BOLT_SESSION_BUFFER:-16M}"
+BUFFER_BUDGET="${BOLT_BUFFER_BUDGET:-512M}"
 BINARY_SRC=""
 VERSION="${BOLT_VERSION:-}"
 REINSTALL=0
 NO_START=0
 NO_ENABLE=0
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --http) HTTP_ADDR="${2:-}"; shift 2 ;;
-        --token) TOKEN="${2:-}"; shift 2 ;;
-        --allow) ALLOW="${2:-}"; shift 2 ;;
-        --deny) DENY="${2:-}"; shift 2 ;;
-        --timeout-ms) TIMEOUT_MS="${2:-}"; shift 2 ;;
-        --file-root) FILE_ROOT="${2:-}"; shift 2 ;;
-        --max-upload) MAX_UPLOAD="${2:-}"; shift 2 ;;
-        --binary) BINARY_SRC="${2:-}"; shift 2 ;;
-        --version) VERSION="${2:-}"; shift 2 ;;
-        --reinstall) REINSTALL=1; shift ;;
-        --no-start) NO_START=1; shift ;;
-        --no-enable) NO_ENABLE=1; shift ;;
-        *) echo "未知参数: $1"; echo "用法见脚本头部注释"; exit 1 ;;
-    esac
-done
+need_val() {
+    [ $# -ge 2 ] || { echo "$1 缺少参数值" >&2; exit 1; }
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --http) need_val "$@"; HTTP_ADDR="$2"; shift 2 ;;
+            --token) need_val "$@"; TOKEN="$2"; shift 2 ;;
+            --allow) need_val "$@"; ALLOW="$2"; shift 2 ;;
+            --deny) need_val "$@"; DENY="$2"; shift 2 ;;
+            --timeout-ms) need_val "$@"; TIMEOUT_MS="$2"; shift 2 ;;
+            --file-root) need_val "$@"; FILE_ROOT="$2"; shift 2 ;;
+            --max-upload) need_val "$@"; MAX_UPLOAD="$2"; shift 2 ;;
+            --max-calls) need_val "$@"; MAX_CALLS="$2"; shift 2 ;;
+            --max-conns) need_val "$@"; MAX_CONNS="$2"; shift 2 ;;
+            --max-sessions) need_val "$@"; MAX_SESSIONS="$2"; shift 2 ;;
+            --session-buffer) need_val "$@"; SESSION_BUFFER="$2"; shift 2 ;;
+            --buffer-budget) need_val "$@"; BUFFER_BUDGET="$2"; shift 2 ;;
+            --binary) need_val "$@"; BINARY_SRC="$2"; shift 2 ;;
+            --version) need_val "$@"; VERSION="$2"; shift 2 ;;
+            --reinstall) REINSTALL=1; shift ;;
+            --no-start) NO_START=1; shift ;;
+            --no-enable) NO_ENABLE=1; shift ;;
+            *) echo "未知参数: $1"; echo "用法见脚本头部注释"; exit 1 ;;
+        esac
+    done
+}
+
+parse_args "$@"
 
 REPO=jocay/bolt
 BIN_PATH=/usr/local/bin/bolt
@@ -65,6 +88,20 @@ UNIT_FILE=/etc/systemd/system/bolt.service
 
 say()  { printf '\033[1;32m[bolt]\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m[bolt] 错误:\033[0m %s\n' "$*"; exit 1; }
+
+# 先拦截明显的误配置,避免重装时覆盖可用的服务。最终由 bolt 校验实际监听 IP。
+validate_auth() {
+    case "$HTTP_ADDR" in
+        :[0-9]*|localhost:*|127.*:*|'[::1]':*) ;;
+        *) [ -n "$TOKEN" ] || die "非回环地址必须设置 --token 或 BOLT_TOKEN" ;;
+    esac
+    case "$TOKEN" in
+        [[:space:]]*|*[[:space:]]|*'
+'*) die "令牌不能含有换行或首尾空白" ;;
+    esac
+}
+
+validate_auth
 
 [ "$(id -u)" -eq 0 ] || die "需要 root 权限"
 OS=$(uname -s)
@@ -107,6 +144,18 @@ fetch() {
     fi
 }
 
+verify_release_sha256() {
+    fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" || die "无法下载 SHA256SUMS,已取消安装"
+    want=$(awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1}' "$TMP/SHA256SUMS")
+    if command -v sha256sum >/dev/null 2>&1; then
+        got=$(sha256sum "$1" | awk '{print $1}')
+    else
+        got=$(shasum -a 256 "$1" | awk '{print $1}')
+    fi
+    [ -n "$want" ] && [ "$want" = "$got" ] || die "SHA-256 校验失败(期望 $want,实际 $got)"
+    say "SHA-256 校验通过"
+}
+
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p /usr/local/bin
@@ -116,11 +165,16 @@ if [ -n "$BINARY_SRC" ]; then
     if [ -f "$BINARY_SRC" ]; then
         say "使用本地二进制: $BINARY_SRC"
         cp "$BINARY_SRC" "$TMP/bolt"
-    elif echo "$BINARY_SRC" | grep -q '^https\?://'; then
-        say "下载二进制: $BINARY_SRC"
-        fetch "$BINARY_SRC" "$TMP/bolt" || die "下载失败"
     else
-        die "二进制来源不存在: $BINARY_SRC"
+        case "$BINARY_SRC" in
+            http://*|https://*)
+                say "下载二进制: $BINARY_SRC"
+                fetch "$BINARY_SRC" "$TMP/bolt" || die "下载失败"
+                ;;
+            *)
+                die "二进制来源不存在: $BINARY_SRC"
+                ;;
+        esac
     fi
 elif [ -n "${BOLT_DL_URL:-}" ]; then
     say "下载二进制: $BOLT_DL_URL"
@@ -135,17 +189,7 @@ else
     ASSET="bolt-$PLATFORM-$ARCH"
     say "从 GitHub Release 下载: $BASE/$ASSET"
     fetch "$BASE/$ASSET" "$TMP/bolt" || die "下载失败(Release ${VERSION:-latest} 可能缺少 $ASSET 附件)"
-    # 有 SHA256SUMS 附件时校验
-    if fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
-        want=$(awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1}' "$TMP/SHA256SUMS")
-        if command -v sha256sum >/dev/null 2>&1; then
-            got=$(sha256sum "$TMP/bolt" | awk '{print $1}')
-        else
-            got=$(shasum -a 256 "$TMP/bolt" | awk '{print $1}')
-        fi
-        [ -n "$want" ] && [ "$want" = "$got" ] || die "SHA-256 校验失败(期望 $want,实际 $got)"
-        say "SHA-256 校验通过"
-    fi
+    verify_release_sha256 "$TMP/bolt"
 fi
 chmod 0755 "$TMP/bolt"
 if [ "$PLATFORM" = darwin ]; then
@@ -193,6 +237,11 @@ if [ "$OS" = Darwin ]; then
         <key>BOLT_TIMEOUT_MS</key><string>$(xml_escape "$TIMEOUT_MS")</string>
         <key>BOLT_FILE_ROOT</key><string>$(xml_escape "$FILE_ROOT")</string>
         <key>BOLT_MAX_UPLOAD</key><string>$(xml_escape "$MAX_UPLOAD")</string>
+        <key>BOLT_MAX_CALLS</key><string>$(xml_escape "$MAX_CALLS")</string>
+        <key>BOLT_MAX_CONNS</key><string>$(xml_escape "$MAX_CONNS")</string>
+        <key>BOLT_MAX_SESSIONS</key><string>$(xml_escape "$MAX_SESSIONS")</string>
+        <key>BOLT_SESSION_BUFFER</key><string>$(xml_escape "$SESSION_BUFFER")</string>
+        <key>BOLT_BUFFER_BUDGET</key><string>$(xml_escape "$BUFFER_BUDGET")</string>
     </dict>
     <key>WorkingDirectory</key><string>/var/root</string>
     <key>RunAtLoad</key><true/>
@@ -231,26 +280,29 @@ PLISTEOF
 fi
 
 # ---------- 2. 写入环境配置 ----------
+write_linux_env() {
+    # 在私有目录生成配置,首次安装与重装均显式收紧权限。
+    (
+        umask 077
+        exec > "$TMP/bolt.env"
+        printf '# bolt 服务配置,修改后 systemctl restart bolt\n'
+        printf 'BOLT_TIMEOUT_MS=%s\n' "$TIMEOUT_MS"
+        printf 'BOLT_MAX_CALLS=%s\n' "$MAX_CALLS"
+        printf 'BOLT_MAX_CONNS=%s\n' "$MAX_CONNS"
+        printf 'BOLT_MAX_SESSIONS=%s\n' "$MAX_SESSIONS"
+        printf 'BOLT_SESSION_BUFFER=%s\n' "$SESSION_BUFFER"
+        printf 'BOLT_BUFFER_BUDGET=%s\n' "$BUFFER_BUDGET"
+        if [ -n "$TOKEN" ]; then printf 'BOLT_TOKEN=%s\n' "$TOKEN"; fi
+        if [ -n "$ALLOW" ]; then printf 'BOLT_ALLOW=%s\n' "$ALLOW"; fi
+        if [ -n "$DENY" ]; then printf 'BOLT_DENY=%s\n' "$DENY"; fi
+        if [ -n "$FILE_ROOT" ]; then printf 'BOLT_FILE_ROOT=%s\n' "$FILE_ROOT"; fi
+        if [ -n "$MAX_UPLOAD" ]; then printf 'BOLT_MAX_UPLOAD=%s\n' "$MAX_UPLOAD"; fi
+    )
+    install -o root -g root -m 0600 "$TMP/bolt.env" "$ENV_FILE"
+}
+
 say "写入配置: $ENV_FILE"
-printf '# bolt 服务配置,修改后 systemctl restart bolt\n' > "$ENV_FILE"
-printf 'BOLT_TIMEOUT_MS=%s\n' "$TIMEOUT_MS" >> "$ENV_FILE"
-if [ -n "$TOKEN" ]; then
-    printf 'BOLT_TOKEN=%s\n' "$TOKEN" >> "$ENV_FILE"
-fi
-if [ -n "$ALLOW" ]; then
-    printf 'BOLT_ALLOW=%s\n' "$ALLOW" >> "$ENV_FILE"
-fi
-if [ -n "$DENY" ]; then
-    printf 'BOLT_DENY=%s\n' "$DENY" >> "$ENV_FILE"
-fi
-if [ -n "$FILE_ROOT" ]; then
-    printf 'BOLT_FILE_ROOT=%s\n' "$FILE_ROOT" >> "$ENV_FILE"
-fi
-if [ -n "$MAX_UPLOAD" ]; then
-    printf 'BOLT_MAX_UPLOAD=%s\n' "$MAX_UPLOAD" >> "$ENV_FILE"
-fi
-[ -z "$TOKEN" ] && [ -z "$ALLOW" ] && [ -z "$DENY" ] && \
-    printf '# 默认无认证无白名单;监听公网时请设置 BOLT_TOKEN 与 BOLT_ALLOW\n' >> "$ENV_FILE"
+write_linux_env
 
 # ---------- 3. 写入 systemd 单元 ----------
 say "写入服务单元: $UNIT_FILE"
@@ -263,7 +315,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=$BIN_PATH --http $HTTP_ADDR
-EnvironmentFile=-$ENV_FILE
+EnvironmentFile=$ENV_FILE
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=10

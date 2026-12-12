@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """bolt HTTP 模式端到端测试"""
-import hashlib, http.client, json, os, shutil, subprocess, sys, tempfile, threading, time
+import atexit, hashlib, http.client, json, os, shutil, subprocess, sys, tempfile, threading, time
 from urllib.parse import urlsplit
 
 # 二进制路径:环境变量 BOLT_BIN 优先,默认为仓库内的 release 产物
@@ -19,9 +19,31 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name} {detail}")
 
 tmpdir = tempfile.mkdtemp(prefix="bolt-http-e2e-")
-proc = subprocess.Popen([BOLT, "--http", f"127.0.0.1:{PORT}"], stderr=subprocess.PIPE)
-proc2 = subprocess.Popen([BOLT, "--http", f"127.0.0.1:{PORT2}", "--token", TOKEN, "--file-root", tmpdir], stderr=subprocess.PIPE)
+clean_env = {k: v for k, v in os.environ.items() if not k.startswith("BOLT_")}
+procs = []
+def cleanup():
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            pass
+    shutil.rmtree(tmpdir, ignore_errors=True)
+atexit.register(cleanup)
+
+proc = subprocess.Popen([BOLT, "--http", f"127.0.0.1:{PORT}"], stderr=subprocess.PIPE, env=clean_env)
+procs.append(proc)
+proc2 = subprocess.Popen([BOLT, "--http", f"127.0.0.1:{PORT2}", "--file-root", tmpdir],
+                         stderr=subprocess.PIPE, env={**clean_env, "BOLT_TOKEN": TOKEN})
+procs.append(proc2)
 time.sleep(0.5)
+assert proc.poll() is None and proc2.poll() is None, "测试端口不可用或服务启动失败"
+
+for args, expected in [(["--help"], 0), (["--token"], 2), (["--timeout-ms", "bad"], 2),
+                       (["--http", f"127.0.0.1:{PORT}"], 1)]:
+    ret = subprocess.run([BOLT, *args], env=clean_env, capture_output=True, timeout=5)
+    check(f"exit code {args}", ret.returncode == expected, str(ret.returncode))
 
 def request(method, path, body=None, headers=None, port=PORT, timeout=30):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -159,12 +181,17 @@ st, _, _ = request("PUT", "/mcp")
 check("405 method", st == 405)
 st, hdrs, _ = request("OPTIONS", "/mcp")
 check("options cors", st == 204 and hdrs.get("access-control-allow-origin") == "*" and "Mcp-Session-Id" in hdrs.get("access-control-allow-headers", ""))
+st, hdrs, _ = request("OPTIONS", "/mcp", headers={"Origin": "http://localhost:4173"})
+check("options echo origin", st == 204 and hdrs.get("access-control-allow-origin") == "http://localhost:4173" and hdrs.get("vary") == "Origin", str(hdrs))
+st, _, _ = request("OPTIONS", "/mcp", headers={"Origin": "https://evil.example.com"})
+check("options evil origin 403", st == 403, str(st))
 
 # 9. origin 校验
 st, ct, data = post({"jsonrpc": "2.0", "id": 50, "method": "ping"}, origin="https://evil.example.com")
 check("evil origin 403", st == 403, str(st))
-st, ct, data = post({"jsonrpc": "2.0", "id": 51, "method": "ping"}, origin="http://localhost:4173")
-check("localhost origin ok", st == 200, str(st))
+st, hdrs, _ = request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 51, "method": "ping"}),
+                      {"Content-Type": "application/json", "Accept": "application/json", "Origin": "http://localhost:4173"})
+check("localhost origin ok", st == 200 and hdrs.get("access-control-allow-origin") == "http://localhost:4173" and hdrs.get("vary") == "Origin", f"{st} {hdrs}")
 
 # 10. GET 无 Accept 头也返回 SSE(宽松)
 c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
@@ -204,6 +231,15 @@ check("tools/list http", names[-4:] == ["file_read", "file_write", "file_stat", 
 
 # 14. /files:Bearer 认证、签名链接、Range、chunked 上传、目录限制
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+probe = 'if [ -z "$BOLT_TOKEN" ]; then echo clean; else echo inherited; fi'
+r = call("run_command", {"command": probe}, port=PORT2, auth=AUTH["Authorization"])
+check("command environment", r["result"]["structuredContent"]["stdout"].strip() == "clean")
+r = call("shell_open", {}, port=PORT2, auth=AUTH["Authorization"])
+probe_id = r["result"]["structuredContent"]["session_id"]
+call("shell_write", {"session_id": probe_id, "input": probe}, port=PORT2, auth=AUTH["Authorization"])
+r = call("shell_read", {"session_id": probe_id}, port=PORT2, auth=AUTH["Authorization"])
+check("shell environment", r["result"]["structuredContent"]["output"].strip() == "clean")
+call("shell_close", {"session_id": probe_id}, port=PORT2, auth=AUTH["Authorization"])
 fpath = os.path.join(tmpdir, "data.bin")
 payload = os.urandom(300_000)
 # 未认证请求在读取 body 前即返回 401 并关闭连接,这里用小 body 避免客户端写入时 broken pipe
@@ -243,10 +279,10 @@ check("bad signature 403", st == 403, str(st))
 r = call("file_link", {"path": "/etc/hosts"}, port=PORT2, auth=AUTH["Authorization"])
 check("file_link outside root", r["result"].get("isError") is True)
 
-proc.kill()
-proc2.kill()
+proc.kill(); proc.wait(timeout=3)
+proc2.kill(); proc2.wait(timeout=3)
 err = proc.stderr.read().decode()
-shutil.rmtree(tmpdir, ignore_errors=True)
+cleanup()
 print(f"\n=== HTTP: {passed} passed, {failed} failed ===")
 if failed and err.strip():
     print("bolt stderr:", err[:400])

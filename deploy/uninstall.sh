@@ -35,6 +35,10 @@ rm_bins() {
             say "已删除 $f"
         fi
     done
+    if [ -d "$BIN_PATH.update.lock" ]; then
+        rmdir "$BIN_PATH.update.lock" 2>/dev/null || rm -rf "$BIN_PATH.update.lock"
+        say "已删除 $BIN_PATH.update.lock"
+    fi
     rm -rf /tmp/bolt-update.* /tmp/bolt-upgrade 2>/dev/null || true
 }
 

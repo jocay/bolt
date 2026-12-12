@@ -18,8 +18,9 @@ curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/install.sh |
 
 脚本会:识别平台 → 从 GitHub Release 下载最新版二进制并校验 SHA-256 → 装到 `/usr/local/bin/bolt` → 写入配置 → 注册系统服务(Linux 为 systemd 的 `bolt`,macOS 为 launchd 的 `io.jocay.bolt`)→ 设置开机自启并启动。
 
-- 目前 Release 提供 `linux-amd64` / `linux-arm64`(glibc ≥ 2.28,Debian 10 / Ubuntu 18.10 及以上)和 `darwin-arm64` / `darwin-amd64`(macOS 11+);其他平台请[从源码构建](#从源码构建)后用 `--binary` 安装。
-- 只在本机使用、或放在反向代理后面时,监听 `127.0.0.1:端口` 即可;直接对外监听 `0.0.0.0` 时务必设置 `--token`。
+- 目前 Release 提供 `linux-amd64` / `linux-arm64`(glibc ≥ 2.28,Debian 10 / Ubuntu 18.10 及以上)、`darwin-arm64` / `darwin-amd64`(macOS 11+)和 `windows-amd64.exe`(Windows x86_64);其他平台请[从源码构建](#从源码构建)后用 `--binary` 安装。
+- 本机或本机反向代理可监听 `127.0.0.1:端口`。非回环地址必须提供 `--token` 或 `BOLT_TOKEN`。远程客户端建议通过 HTTPS 反向代理连接。
+- 默认从 GitHub Release 下载时必须取得 `SHA256SUMS` 并通过校验。使用 `--binary` 或 `BOLT_DL_URL` 时请自行验证来源和摘要。
 - 已安装的设备再次执行会被拒绝,以免按新参数重写配置时丢掉令牌。升级请用[更新](#更新),确实要重装加 `--reinstall`。
 
 更多参数写在 `sh -s --` 之后,例如限制命令和文件目录:
@@ -37,6 +38,8 @@ curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/install.sh |
 | `--timeout-ms <n>` | 命令默认超时,默认 30000 |
 | `--file-root <d1,d2>` | 文件功能允许访问的目录(配置 `--allow` 时必填,否则文件功能禁用) |
 | `--max-upload <n>` | `PUT /files` 单次上传上限,默认 2G |
+| `--max-calls` / `--max-conns` / `--max-sessions` | 并发工具调用、HTTP 连接、持久化 shell 会话上限,默认分别为 128、512、64 |
+| `--session-buffer` / `--buffer-budget` | 单个 shell 的输出缓冲与大请求、命令捕获的共享额度,默认分别为 16M 和 512M |
 | `--version <tag>` | 安装指定版本,默认最新 |
 | `--binary <路径或URL>` | 不从 Release 下载,改用本地二进制(如 `scp` 过去的)或指定 URL |
 | `--reinstall` | 已安装时按本次参数重写配置 |
@@ -71,8 +74,10 @@ claude mcp add --transport http bolt https://bolt.example.com/mcp --header "Auth
 curl -fsSL https://raw.githubusercontent.com/jocay/bolt/main/deploy/update.sh | sudo sh
 ```
 
-- 已是最新版本时直接跳过,不会自动降级;新版本服务起不来时自动回滚,旧版本备份在 `/usr/local/bin/bolt.bak`。
-- 重启由独立进程完成,所以让 AI 通过 bolt 自己执行更新也安全(只是这次调用的连接会断开,稍后重连即可)。
+- **升级前检查监听地址和令牌。** 非回环地址未设置令牌时,新版会拒绝启动。更新保留已有配置文件和服务单元。使用旧版安装脚本的 Linux 主机应确认 `/etc/bolt.env` 属于 root 且权限为 `0600`,并将旧单元中的 `EnvironmentFile=-/etc/bolt.env` 改为 `EnvironmentFile=/etc/bolt.env` 后重新加载单元。
+- 同一时间只允许一次更新。版本相同时跳过,默认不降级。更新锁为 `/usr/local/bin/bolt.update.lock`,旧版本备份为 `/usr/local/bin/bolt.bak`。
+- 独立进程负责重启和检查。通过 bolt 自身执行更新时,当前连接可能断开。脚本检查进程是否已更换且保持运行。标准的回环或通配监听地址在有 curl 且能读取普通令牌配置时,还会通过本机 `initialize` 核对运行版本。自定义监听地址等场景只检查进程状态。
+- 新版检查失败会尝试恢复备份并重新检查。只有旧版恢复成功才报告 `rolled-back`。若出现 `rollback-failed` 或超时,请检查服务日志及脚本输出的状态文件。
 - 可选参数(写在 `sh -s --` 之后):`--version v0.2.0` 安装指定版本,`--binary ./bolt` 使用本地二进制,`--force` 同版本也重装。
 
 ### 卸载
@@ -122,7 +127,7 @@ bolt --http 0.0.0.0:8080 --token mysecret --allow "git,docker,curl" --file-root 
 
 所有工具结果都同时提供 `content` 与 `structuredContent`(`file_read` 为两块 `content`:元数据 JSON + 文件内容)。
 
-`run_command` 返回:`exit_code` / `signal` / `timed_out` / `cancelled` / `detached` / `duration_ms` / `stdout` / `stderr` / 截断标志等。命令退出后若仍有后台进程占用输出管道(如 `python -m http.server &`),等待 300ms 后返回 `detached=true`,后台进程继续运行。
+`run_command` 返回 `exit_code`、`signal`、`timed_out`、`cancelled`、`detached`、`draining_pipes`、`duration_ms`、`stdout`、`stderr` 和截断标志等。主进程退出后若仍有后台进程占用输出管道,等待 300 ms 后返回 `detached=true`。`draining_pipes` 表示宽限期结束时仍需排空的输出管道数(0 至 2)。后台进程继续运行,已捕获的缓冲会交给响应并释放。
 
 ## 文件传输
 
@@ -148,15 +153,20 @@ CLI 参数(环境变量 `BOLT_*` 为回退):
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--http <addr>` | 无(stdio) | 启用 Streamable HTTP 监听地址,如 `127.0.0.1:8080`(`:8080` 等价于 `127.0.0.1:8080`) |
-| `--token <t>` | 无 | HTTP 要求 `Authorization: Bearer <t>` |
+| `--token <t>` | 无 | HTTP 要求 `Authorization: Bearer <t>`,非回环地址必填 |
 | `--allow <a,b>` | 空 | 命令白名单(按程序名精确匹配;非空时 shell 模式禁止元字符) |
 | `--deny <a,b>` | 空 | 命令黑名单(按程序名匹配命令中每一段,尽力而为) |
-| `--timeout-ms <n>` | 30000 | 命令默认超时(工具参数可覆盖,0 = 无限) |
+| `--timeout-ms <n>` | 30000 | 命令默认超时(工具参数可覆盖,0 = 无限,最大 21600000) |
 | `--cwd <dir>` | 当前 | 命令与相对文件路径的默认工作目录 |
-| `--max-output <n>` | 1M | 单流输出捕获上限(支持 K/M/G) |
-| `--allow-origin <url>` | localhost/127.0.0.1 | 额外允许的 HTTP Origin(防 DNS rebinding) |
+| `--max-output <n>` | 1M | 单流输出捕获上限(支持 K/M/G,最大 64M) |
+| `--allow-origin <url>` | localhost/127.0.0.1/[::1] | 额外允许的 HTTP Origin(防 DNS rebinding) |
 | `--file-root <d1,d2>` | 不限 | 文件工具与 `/files` 只能访问这些目录;配置了 `--allow` 时必须设置,否则文件功能禁用 |
 | `--max-upload <n>` | 2G | `PUT /files` 单次上传上限(支持 K/M/G) |
+| `--max-calls <n>` | 128 | 并发工具调用上限,对应 `BOLT_MAX_CALLS` |
+| `--max-conns <n>` | 512 | HTTP 连接上限,对应 `BOLT_MAX_CONNS` |
+| `--max-sessions <n>` | 64 | shell 会话上限,含启动中的会话,对应 `BOLT_MAX_SESSIONS` |
+| `--session-buffer <n>` | 16M | 每个 shell 的环形输出缓冲,16K 至 64M,对应 `BOLT_SESSION_BUFFER` |
+| `--buffer-budget <n>` | 512M | 大请求与命令输出捕获的共享额度,对应 `BOLT_BUFFER_BUDGET` |
 
 ```bash
 export BOLT_TOKEN=xxx BOLT_ALLOW="git,docker" BOLT_TIMEOUT_MS=60000 BOLT_FILE_ROOT=/srv/data
@@ -171,17 +181,18 @@ bolt --http 127.0.0.1:8080
 - Streamable HTTP:
   - `initialize` 时签发 `Mcp-Session-Id`;携带该头的请求按会话隔离 shell 会话与取消,未知/过期 ID 返回 404,`DELETE /mcp` 终止会话并清理其资源;不带该头的客户端共用一个匿名作用域(兼容无状态客户端)
   - POST:通知 → 202;请求 → JSON 或 SSE。`Accept` 含 `text/event-stream` 的 `tools/call` 会在同一个 SSE 响应里先推进度通知、最后推结果
-  - GET:长连接 SSE 流(接收本会话的服务器通知 + 10s 心跳)
-  - 支持 chunked 请求体、CORS、Origin 校验、Bearer 认证
+  - 同一作用域有多个 GET SSE 流时,一条通知只投递给其中一个可写的流。空闲时每 10 秒发送心跳。进度是累计值,队列满时允许跳过中间进度,最终响应仍会发送。
+  - 兼容省略 `MCP-Protocol-Version` 的客户端。显式提交无效或不支持的版本时返回 HTTP 400。
+  - 支持 chunked 请求体(拒绝同时携带 `Transfer-Encoding` 与 `Content-Length`)、CORS(携带允许的 `Origin` 时精确回显并附 `Vary: Origin`)、Origin 校验(含 `OPTIONS` 预检)、Bearer 认证
 
 ## 性能与资源
 
-- 复用缓冲区,输出计数用原子操作,进度推送不占主循环;stdio 每个工具调用一个工作线程,HTTP 每个连接一个线程
-- 子进程独占进程组(`setpgid`),超时/取消按进程组 `SIGKILL`,连带杀掉整棵进程树,无僵尸
-- 上限:并发工具调用 128、HTTP 连接 512、shell 会话 64(空闲 30 分钟回收)、MCP 会话 1024(空闲 24 小时回收)
-- 实测(本机,含 Python 客户端逐字节 I/O 开销):
-  - ping 往返吞吐 ≈ **14,700 msg/s**
-  - 并发 `echo` 命令平均 **4.7 ms/次**(进程 spawn + 捕获输出)
+- stdio 工具调用、POST SSE 和 shell 写入复用工作线程,最多保留 8 个空闲线程。HTTP 每连接一个线程。等待命令退出时每 200 ms 检查一次进度,收到退出状态即可结束等待。
+- `tools/list` 在启动时预序列化缓存;`run_command` / `shell_read` 跳过中间 `Value` 树直接序列化,`content.text` 与 `structuredContent` 共用单次序列化结果以降低大输出内存峰值。公网大输出场景建议在前置反向代理(Nginx / Caddy)开启 gzip 或 zstd 压缩。
+- `--buffer-budget` 按每次 `run_command` 的两路输出上限预留额度。stdio 工具请求和 `POST /mcp` 请求体按超出 64 KiB 的部分预留(请求体缓冲按 64 KiB 起步渐进扩容),chunked 请求按 16 MiB 上限估算。额度不足时返回工具错误或 HTTP 503。`PUT /files` 仍采用流式传输。
+- 该额度只约束上述缓冲。独立的 shell 环形缓冲、JSON 解析与序列化、线程和子进程会额外占用内存。小主机可结合 `--max-sessions 8 --session-buffer 4M --buffer-budget 96M` 降低上限。
+- HTTP 请求头最多 64 KiB,收到首字节后最多等待 15 秒。stdio 单条消息最多 16 MiB,超长行报错一次并丢弃到下一行。
+- shell 会话空闲 30 分钟回收。MCP 会话上限 1024,空闲 24 小时回收。
 - 构建配置:`lto = "fat"`、`codegen-units = 1`、`strip = true`
 
 ## 测试
@@ -189,6 +200,7 @@ bolt --http 127.0.0.1:8080
 ```bash
 cargo test --release          # 单元测试(策略/编码与摘要/HTTP 解析/文件读写与目录限制/会话缓冲/执行引擎等)
 cargo test --release test_files   # 只跑某一个
+cargo build --release --locked    # 为端到端测试构建可执行文件
 ```
 
 端到端测试脚本在 `docs/`(需要 Unix 主机;二进制路径默认 `target/release/bolt`,可用 `BOLT_BIN` 指定):
@@ -196,22 +208,27 @@ cargo test --release test_files   # 只跑某一个
 ```bash
 python3 docs/bolt_stdio_test.py   # stdio 端到端
 python3 docs/bolt_http_test.py    # HTTP 端到端(含 Mcp-Session-Id、/files、签名链接)
+python3 docs/bolt_deploy_test.py  # 离线模拟安装及更新故障,不需要 root 或运行中的服务
+python3 docs/bolt_bench.py        # 测量 stdio 短命令、HTTP keep-alive、1 MiB 大输出与 /files 吞吐及峰值 RSS
 ```
+
+分支推送和 PR 触发 `ci.yml`。Linux、macOS、Windows 执行 Clippy 与单元测试,前两个平台还运行端到端测试和基准。发布标签复用同一套检查,通过后才发布附件。
 
 ## 安全说明
 
-- 默认只接受本机连接(`127.0.0.1`),对外公开需显式 `0.0.0.0` + `--token`(未设置时启动日志会警告)
+- 默认使用 stdio。HTTP 模式按实际绑定 IP 判断是否为回环地址。非回环地址缺失令牌时拒绝启动。退出码 0 表示正常退出或查看帮助,1 表示运行失败,2 表示参数或配置错误。
+- 服务从子命令和持久化 shell 的环境中移除 `BOLT_TOKEN`。仍应限制服务账户可访问的文件和命令。
 - 该服务器等于远程 root shell 入口,务必配置认证后再暴露公网
-- 白名单(`--allow`):按程序名精确匹配,shell 模式下禁止 `; & | $ \` < > ( ) { }` 和换行,防止 `git status; rm -rf ~` 这类串联绕过;`shell_write` 写入的每一行同样受检。注意白名单内的程序如果自身能执行任意命令(`sh`、`env`、`docker`、`find -exec`、`git -c ...`),白名单就约束不了它
+- 白名单(`--allow`):按程序名精确匹配,shell 模式下禁止 `; & | $ \` < > ( ) { }` 和换行,防止 `git status; rm -rf ~` 这类串联绕过;`shell_write` 会结合未换行前缀合并反斜杠续行后逐行复检,防止 `newline=false` 分片绕过。注意白名单内的程序如果自身能执行任意命令(`sh`、`env`、`docker`、`find -exec`、`git -c ...`),白名单就约束不了它
 - 黑名单(`--deny`):检查命令每一段的程序名(去掉路径、引号、转义和前置的 `VAR=x`),但仍可能被包装命令绕过,只适合防误操作
 - 文件功能等同于任意写文件(可写 `authorized_keys`、crontab),所以配置白名单时必须用 `--file-root` 限定目录,否则文件功能自动禁用;路径会解析符号链接并拒绝 `..` 逃逸
 - 不同 MCP 会话之间的 shell 会话与取消相互隔离;HTTP 客户端无法通过 `notifications/exit` 关停服务
-- Unix 下命令在独立进程组运行,取消/超时会连带杀掉子进程;收到 SIGINT/SIGTERM(Windows 为 Ctrl+C)时先清理全部子进程再退出
+- Unix 下命令在独立进程组运行,取消/超时会连带杀掉子进程;Windows 下子进程绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Win32 Job Object,取消/超时或服务异常退出都会连带清理整棵进程树;收到 SIGINT/SIGTERM(Windows 为 Ctrl+C)时先清理全部子进程再退出
 
 ## 平台
 
-- Linux / macOS(完整功能:进程组杀、信号处理)
-- Windows(基础功能:`cmd /C`、`taskkill /T` 杀进程树、Ctrl+C 清理退出)
+- Linux / macOS(完整功能:进程组杀、信号处理、systemd/launchd 一键部署)
+- Windows(独立 `bolt-windows-amd64.exe`:`cmd /C`、Win32 Job Object 整树清理防孤儿进程、Ctrl+C 清理退出)
 
 ## 部署细节
 
@@ -249,7 +266,7 @@ macOS 服务的工作目录为 `/var/root`,PATH 包含 `/opt/homebrew/bin` 和 `
 ```bash
 sudo install -m 0755 target/release/bolt /usr/local/bin/bolt
 sudo cp deploy/bolt.service /etc/systemd/system/
-sudo cp deploy/bolt.env.example /etc/bolt.env   # 按需修改(监听地址在 service 文件 ExecStart)
+sudo install -m 0600 -o root -g root deploy/bolt.env.example /etc/bolt.env   # 首次部署后按需修改
 sudo systemctl daemon-reload
 sudo systemctl enable --now bolt                 # 开机自启 + 立即启动
 ```

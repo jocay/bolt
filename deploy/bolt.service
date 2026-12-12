@@ -9,7 +9,7 @@ Type=simple
 ExecStart=/usr/local/bin/bolt --http 127.0.0.1:8080
 # 修改监听地址示例(对外暴露请务必在 /etc/bolt.env 设置 BOLT_TOKEN):
 # ExecStart=/usr/local/bin/bolt --http 0.0.0.0:8080
-EnvironmentFile=-/etc/bolt.env
+EnvironmentFile=/etc/bolt.env
 Restart=on-failure
 RestartSec=2
 # 优雅停机:收到 SIGTERM 后 bolt 会杀掉全部子进程再退出

@@ -5,7 +5,8 @@ import faulthandler, json, os, subprocess, sys, threading, time
 
 # 二进制路径:环境变量 BOLT_BIN 优先,默认为仓库内的 release 产物
 BOLT = os.environ.get("BOLT_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "bolt")
-proc =subprocess.Popen([BOLT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+proc = subprocess.Popen([BOLT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                        env={k: v for k, v in os.environ.items() if not k.startswith("BOLT_")})
 sent = {}
 next_id = [0]
 
@@ -117,21 +118,10 @@ while time.time() < deadline:
     m = recv(timeout=deadline - time.time())
     if m.get("method") == "notifications/progress" and m.get("params", {}).get("progressToken") == "tok-1":
         got_progress = True
-        break
     if m.get("id") == i:
         break
 check("progress notification", got_progress)
-# 排空管道:打印残留
-import select
-import os
-while True:
-    r, _, _ = select.select([proc.stdout], [], [], 0)
-    if not r: break
-    try:
-        m = recv(timeout=2)
-        print("  LEFT:", m.get("id"), m.get("method"))
-    except Exception:
-        break
+check("progress final result", m.get("id") == i and m["result"]["structuredContent"]["exit_code"] == 0)
 
 # 8. 并发:同时两个命令
 i1 = send("tools/call", {"name": "run_command", "arguments": {"command": "sleep 0.6; echo ONE"}})
