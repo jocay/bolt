@@ -62,7 +62,16 @@ pub(crate) fn resolve_path(cfg: &Config, p: &str, mkdirs: bool) -> Result<PathBu
     if p.is_empty() {
         return Err(ferr(400, "'path' 不能为空"));
     }
-    let raw = PathBuf::from(p);
+    // Windows 下去掉非 UNC 的 \\?\ verbatim 前缀并统一斜杠,确保 Path::components 正常处理 '/' 与 '..'
+    let clean: Cow<'_, str> = if cfg!(windows) {
+        match p.strip_prefix(r"\\?\") {
+            Some(rest) if !rest.starts_with("UNC") => Cow::Owned(rest.replace('/', "\\")),
+            _ => Cow::Borrowed(p),
+        }
+    } else {
+        Cow::Borrowed(p)
+    };
+    let raw = PathBuf::from(clean.as_ref());
     let abs = if raw.is_absolute() {
         raw
     } else {

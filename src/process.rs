@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn test_windows_job_object_kills_tree() {
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"])
+        cmd.args(["/C", "ping", "-n", "30", "127.0.0.1"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

@@ -188,7 +188,13 @@ mod tests {
             deny: vec!["rm".into()],
             ..Default::default()
         };
-        for bad in ["rm -rf /", "ls; rm -rf /", "ls && /bin/rm x", "FOO=1 rm x", "echo $(rm x)", "\"rm\" x", "r\\m x"] {
+        for bad in ["rm -rf /", "ls; rm -rf /", "ls && /bin/rm x", "FOO=1 rm x", "echo $(rm x)", "\"rm\" x"] {
+            assert!(policy_check(&cfg2, bad, true).is_err(), "{bad}");
+        }
+        #[cfg(unix)]
+        assert!(policy_check(&cfg2, "r\\m x", true).is_err());
+        #[cfg(windows)]
+        for bad in ["C:\\bin\\RM.EXE x", "rm.cmd x"] {
             assert!(policy_check(&cfg2, bad, true).is_err(), "{bad}");
         }
         for ok in ["ls", "echo rm", "git rm x", "rmdir x", ""] {
